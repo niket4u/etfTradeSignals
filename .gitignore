@@ -1,3 +1,4 @@
+# Python (etfTradeSignals)
 .env
 __pycache__/
 logs/
@@ -6,3 +7,9 @@ logs/
 *.pyd
 .Python
 db.sqlite3
+
+# TaxWise AI (React/Vite)
+taxwise-ai/node_modules/
+taxwise-ai/dist/
+taxwise-ai/.env
+taxwise-ai/.env.local
