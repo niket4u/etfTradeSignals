@@ -151,9 +151,9 @@ function buildAndSend() {
 }
 
 /** Daily closing prices from Yahoo (unofficial, no key needed). Completed days only. */
-function fetchCloses(ticker) {
+function fetchCloses(ticker, range) {
   const url = 'https://query1.finance.yahoo.com/v8/finance/chart/' +
-              encodeURIComponent(ticker) + '?range=2y&interval=1d';
+              encodeURIComponent(ticker) + '?range=' + (range || '2y') + '&interval=1d';
   const response = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
   if (response.getResponseCode() !== 200) throw new Error('price fetch failed, HTTP ' + response.getResponseCode());
 
@@ -165,6 +165,80 @@ function fetchCloses(ticker) {
     .filter(b => b.close !== null && b.date < today);
   if (bars.length < 200) throw new Error('only ' + bars.length + ' days of prices (need 200)');
   return bars;
+}
+
+/**
+ * Run by hand. Replays the rules on up to 10 years of prices and fills the Backtest tab.
+ * A signal is acted on at the NEXT day's close: buy on BUY, sell to cash on SELL,
+ * no change on HOLD. Ignores fees, taxes, dividends and interest on cash.
+ */
+function backtest() {
+  const ss = SpreadsheetApp.getActive();
+  const tickers = ss.getSheetByName('Tickers').getDataRange().getValues().slice(1)
+    .map(r => String(r[0]).trim().toUpperCase()).filter(String);
+  const vixByDate = {};
+  fetchCloses('^VIX', '10y').forEach(b => { vixByDate[b.date] = b.close; });
+
+  const table = [['Ticker', 'Tested from', 'Days', 'Rules return', 'Buy and hold return',
+                  'Rules worst drop', 'Buy and hold worst drop', '% of days invested',
+                  '20 days after BUY', '20 days after SELL', '20 days after any day']];
+  const problems = [];
+  tickers.forEach(ticker => {
+    try {
+      table.push(backtestOne(ticker, fetchCloses(ticker, '10y'), vixByDate));
+    } catch (e) {
+      problems.push([ticker + ': ' + e.message]);
+    }
+  });
+
+  const sheet = ss.getSheetByName('Backtest') || ss.insertSheet('Backtest');
+  sheet.clear();
+  sheet.getRange(1, 1, table.length, table[0].length).setValues(table);
+  if (table.length > 1) sheet.getRange(2, 4, table.length - 1, 8).setNumberFormat('0.0%');
+  sheet.setFrozenRows(1);
+  if (problems.length) sheet.getRange(table.length + 2, 1, problems.length, 1).setValues(problems);
+}
+
+function backtestOne(ticker, bars, vixByDate) {
+  const closes = bars.map(b => b.close);
+  const start = 199;                       // first day with a 200-day average
+  if (closes.length < start + 30) throw new Error('not enough history to backtest');
+
+  const signals = [];
+  let vix = null;
+  for (let i = start; i < closes.length; i++) {
+    if (vixByDate[bars[i].date] !== undefined) vix = vixByDate[bars[i].date];
+    signals[i] = score(ticker, closes.slice(i - start, i + 1), vix).signal;
+  }
+
+  // Money: 1 = what you started with
+  let rules = 1, hold = 1, rulesPeak = 1, holdPeak = 1, rulesDrop = 0, holdDrop = 0;
+  let invested = false, daysIn = 0, days = 0;
+  for (let i = start + 2; i < closes.length; i++) {
+    // signal from day i-2, traded at the close of day i-1, earns the move to day i
+    if (signals[i - 2] === 'BUY') invested = true;
+    if (signals[i - 2] === 'SELL') invested = false;
+    const change = closes[i] / closes[i - 1];
+    if (invested) { rules *= change; daysIn++; }
+    hold *= change;
+    days++;
+    rulesPeak = Math.max(rulesPeak, rules);
+    holdPeak = Math.max(holdPeak, hold);
+    rulesDrop = Math.min(rulesDrop, rules / rulesPeak - 1);
+    holdDrop = Math.min(holdDrop, hold / holdPeak - 1);
+  }
+
+  // Average price move over the 20 trading days after each kind of signal
+  const after = { BUY: [], SELL: [], ANY: [] };
+  for (let i = start; i + 21 < closes.length; i++) {
+    const move = closes[i + 21] / closes[i + 1] - 1;
+    after.ANY.push(move);
+    if (after[signals[i]]) after[signals[i]].push(move);
+  }
+  const avg = a => a.length ? average(a) : '';
+
+  return [ticker, bars[start + 1].date, days, rules - 1, hold - 1, rulesDrop, holdDrop,
+          daysIn / days, avg(after.BUY), avg(after.SELL), avg(after.ANY)];
 }
 
 /** Latest Yahoo headlines for one ticker. An empty list if none can be read. */

@@ -22,6 +22,16 @@ Gemini reads recent headlines and indicators and adds a second opinion. It never
 
 Don't paste the key into the code. Your holdings are not sent to Gemini.
 
+## Backtest
+In Apps Script, run `backtest`, then look at the `Backtest` tab.
+
+It buys on BUY and sells to cash on SELL, at the next day's close. HOLD changes nothing.
+
+- The rules add value only if they beat **Buy and hold**, or fall much less for a similar return.
+- **20 days after BUY** should be higher than **after any day**; **after SELL** should be lower.
+- Fees, taxes, dividends and interest on cash are ignored. The AI view is not tested.
+- Past results don't predict future ones. Tuning rules to fit the past makes them look better than they are.
+
 ## Rules
 | Rule | +1 | -1 |
 |---|---|---|
