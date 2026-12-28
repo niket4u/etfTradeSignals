@@ -77,6 +77,7 @@ function buildAndSend() {
     try {
       const bars = fetchCloses(ticker);
       const r = score(ticker, bars.map(b => b.close), vix);
+      r.signal = trendSignal(ticker, r);
       const date = lastOf(bars).date;
 
       const ageDays = (Date.now() - new Date(date).getTime()) / 86400000;
@@ -86,7 +87,9 @@ function buildAndSend() {
                    move20Percent: Number(r.move20.toFixed(1)), headlines: fetchHeadlines(ticker) });
 
       const earlier = past.filter(p => p[1] === ticker && String(p[0]) < date);
-      const previous = earlier.length ? lastOf(earlier)[9] : null;
+      let previous = earlier.length ? lastOf(earlier)[9] : null;
+      // ignore signals recorded under the old score rules
+      if (previous === 'HOLD' || (!isCrypto(ticker) && (previous === 'BUY' || previous === 'SELL'))) previous = null;
       if (previous && previous !== r.signal) changes.push(ticker + ': ' + previous + ' -> ' + r.signal);
 
       // Only record each price date once, even if you run it twice
@@ -95,7 +98,8 @@ function buildAndSend() {
                       vix === null ? '' : vix, r.score, r.signal, '', '']);
       }
       lines.push(pad(ticker, 9) + pad(r.signal, 6) + pad(r.close.toFixed(2), 11) +
-                 'RSI ' + r.rsi.toFixed(0) + ', 20d ' + r.move20.toFixed(1) + '%');
+                 'vs 200-day ' + ((r.close / r.sma200 - 1) * 100).toFixed(1) + '%, RSI ' +
+                 r.rsi.toFixed(0) + ', 20d ' + r.move20.toFixed(1) + '%');
 
       if (shares > 0) {
         const value = shares * r.close;
@@ -140,7 +144,9 @@ function buildAndSend() {
     'CHANGES SINCE LAST RUN', changes.length ? changes.join('\n') : 'None', '',
     'MARKET PULSE (AI opinion, can be wrong)', ai ? aiText(ai, forAi) : 'Not available', '',
     'MY HOLDINGS', holdings.length ? holdings.join('\n') : 'None entered on the Tickers tab', '',
-    'SIGNALS (VIX ' + (vix === null ? 'unavailable' : vix.toFixed(1)) + ')', lines.join('\n'), '',
+    'SIGNALS (VIX ' + (vix === null ? 'unavailable' : vix.toFixed(1)) + ')', lines.join('\n'),
+    'Crypto: BUY = above the 200-day average, SELL = below.',
+    'ETFs: ABOVE / BELOW is information only. No tested rule beat buy and hold.', '',
     'PROBLEMS', failures.length ? failures.join('\n') : 'None - all data fetched', '',
     'History: ' + ss.getUrl()
   ].join('\n');
@@ -247,7 +253,7 @@ const TRADE_COST = 0.001;   // 0.1% each time you move in or out
 
 // Each rule answers BUY, SELL or HOLD for one day. x = that day's indicators.
 const RULES = {
-  'Current': x => x.current,
+  'Old score rules': x => x.current,
   'Trend only': x => x.close > x.sma200 ? 'BUY' : 'SELL',
   'Buy the dip': x => {
     if (x.rsi < 30 || (x.close > x.sma200 && x.sma50 > x.sma200)) return 'BUY';
@@ -403,15 +409,23 @@ function aiText(ai, data) {
   return ai.pulse + '\n\n' + lines.join('\n');
 }
 
-/** The rules. Each adds +1 or -1; 2 or more = BUY, -2 or less = SELL. */
+function isCrypto(ticker) { return ticker.endsWith('-USD'); }
+
+/** What the daily email shows: the 200-day trend. */
+function trendSignal(ticker, r) {
+  const above = r.close > r.sma200;
+  if (isCrypto(ticker)) return above ? 'BUY' : 'SELL';
+  return above ? 'ABOVE' : 'BELOW';
+}
+
+/** The old score rules. Each adds +1 or -1; 2 or more = BUY, -2 or less = SELL.
+ * Kept for backtest and compareRules; the Score column records it. */
 function score(ticker, closes, vix) {
   const close = lastOf(closes);
   const sma50 = average(closes.slice(-50));
   const sma200 = average(closes.slice(-200));
   const move20 = (close / closes[closes.length - 21] - 1) * 100;
   const rsi = calcRsi(closes, 14);
-  const isCrypto = ticker.endsWith('-USD');
-
   let total = 0;
   if (close > sma200 && sma50 > sma200) total += 1;      // uptrend
   if (close < sma200 && sma50 < sma200) total -= 1;      // downtrend
@@ -419,7 +433,7 @@ function score(ticker, closes, vix) {
   if (move20 < -2) total -= 1;
   if (rsi < 30) total += 1;                              // oversold
   if (rsi > 70) total -= 1;                              // overbought
-  if (!isCrypto && vix !== null && vix > 30) total -= 1; // market fear
+  if (!isCrypto(ticker) && vix !== null && vix > 30) total -= 1; // market fear
 
   const signal = total >= 2 ? 'BUY' : total <= -2 ? 'SELL' : 'HOLD';
   return { close: close, sma50: sma50, sma200: sma200, move20: move20, rsi: rsi, score: total, signal: signal };
