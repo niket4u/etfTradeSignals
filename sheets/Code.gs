@@ -1,0 +1,157 @@
+/**
+ * ETF Trade Signals - Google Sheets version.
+ * Run setup() once. After that, runDaily() emails you each weekday morning.
+ * Like a VBA module: paste into Extensions > Apps Script.
+ */
+const TIMEZONE = 'America/New_York';
+const RUN_HOUR = 8;
+const DEFAULT_TICKERS = ['SPY', 'QQQ', 'IWM', 'GLD', 'TLT', 'XLE', 'ARKK', 'SOXX', 'TQQQ',
+                         'BTC-USD', 'ETH-USD', 'SOL-USD', 'BNB-USD'];
+const HEADERS = ['Price date', 'Ticker', 'Close', 'RSI', '50-day avg', '200-day avg',
+                 '20-day %', 'VIX', 'Score', 'Signal'];
+
+function setup() {
+  const ss = SpreadsheetApp.getActive();
+  if (!ss.getSheetByName('Tickers')) {
+    const rows = [['Ticker']].concat(DEFAULT_TICKERS.map(t => [t]));
+    ss.insertSheet('Tickers').getRange(1, 1, rows.length, 1).setValues(rows);
+  }
+  if (!ss.getSheetByName('History')) {
+    const h = ss.insertSheet('History');
+    h.getRange('A:A').setNumberFormat('@');   // keep dates as text
+    h.appendRow(HEADERS);
+    h.setFrozenRows(1);
+  }
+  ScriptApp.getProjectTriggers().forEach(t => ScriptApp.deleteTrigger(t));
+  ScriptApp.newTrigger('scheduledRun').timeBased()
+    .everyDays(1).atHour(RUN_HOUR).inTimezone(TIMEZONE).create();
+}
+
+function scheduledRun() {
+  const day = Number(Utilities.formatDate(new Date(), TIMEZONE, 'u'));  // 1=Mon ... 7=Sun
+  if (day <= 5) runDaily();
+}
+
+function runDaily() {
+  try {
+    buildAndSend();
+  } catch (e) {
+    sendMail('ETF Signals - RUN FAILED', 'The daily run stopped:\n\n' + e.stack);
+    throw e;
+  }
+}
+
+function buildAndSend() {
+  const ss = SpreadsheetApp.getActive();
+  const tickers = ss.getSheetByName('Tickers').getDataRange().getValues()
+    .slice(1).map(r => String(r[0]).trim().toUpperCase()).filter(String);
+  const history = ss.getSheetByName('History');
+  const past = history.getDataRange().getValues().slice(1);
+  const failures = [], changes = [], lines = [], newRows = [];
+
+  let vix = null;
+  try {
+    vix = lastOf(fetchCloses('^VIX')).close;
+  } catch (e) {
+    failures.push('VIX: ' + e.message);
+  }
+
+  tickers.forEach(ticker => {
+    try {
+      const bars = fetchCloses(ticker);
+      const r = score(ticker, bars.map(b => b.close), vix);
+      const date = lastOf(bars).date;
+
+      const ageDays = (Date.now() - new Date(date).getTime()) / 86400000;
+      if (ageDays > 5) failures.push(ticker + ': latest price is old (' + date + ')');
+
+      const earlier = past.filter(p => p[1] === ticker && String(p[0]) < date);
+      const previous = earlier.length ? lastOf(earlier)[9] : null;
+      if (previous && previous !== r.signal) changes.push(ticker + ': ' + previous + ' -> ' + r.signal);
+
+      // Only record each price date once, even if you run it twice
+      if (!past.some(p => p[1] === ticker && String(p[0]) === date)) {
+        newRows.push([date, ticker, r.close, r.rsi, r.sma50, r.sma200, r.move20,
+                      vix === null ? '' : vix, r.score, r.signal]);
+      }
+      lines.push(pad(ticker, 9) + pad(r.signal, 6) + pad(r.close.toFixed(2), 11) +
+                 'RSI ' + r.rsi.toFixed(0) + ', 20d ' + r.move20.toFixed(1) + '%');
+    } catch (e) {
+      failures.push(ticker + ': ' + e.message);
+    }
+  });
+
+  if (newRows.length) {
+    history.getRange(history.getLastRow() + 1, 1, newRows.length, HEADERS.length).setValues(newRows);
+  }
+
+  const body = [
+    'CHANGES SINCE LAST RUN', changes.length ? changes.join('\n') : 'None', '',
+    'SIGNALS (VIX ' + (vix === null ? 'unavailable' : vix.toFixed(1)) + ')', lines.join('\n'), '',
+    'PROBLEMS', failures.length ? failures.join('\n') : 'None - all data fetched', '',
+    'History: ' + ss.getUrl()
+  ].join('\n');
+
+  const subject = 'ETF Signals - ' + changes.length + ' change(s)' +
+                  (failures.length ? ' - ' + failures.length + ' PROBLEM(S)' : '');
+  sendMail(subject, body);
+}
+
+/** Daily closing prices from Yahoo (unofficial, no key needed). Completed days only. */
+function fetchCloses(ticker) {
+  const url = 'https://query1.finance.yahoo.com/v8/finance/chart/' +
+              encodeURIComponent(ticker) + '?range=2y&interval=1d';
+  const response = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
+  if (response.getResponseCode() !== 200) throw new Error('price fetch failed, HTTP ' + response.getResponseCode());
+
+  const result = JSON.parse(response.getContentText()).chart.result[0];
+  const closes = result.indicators.quote[0].close;
+  const today = Utilities.formatDate(new Date(), 'UTC', 'yyyy-MM-dd');
+  const bars = result.timestamp
+    .map((t, i) => ({ date: Utilities.formatDate(new Date(t * 1000), 'UTC', 'yyyy-MM-dd'), close: closes[i] }))
+    .filter(b => b.close !== null && b.date < today);
+  if (bars.length < 200) throw new Error('only ' + bars.length + ' days of prices (need 200)');
+  return bars;
+}
+
+/** The rules. Each adds +1 or -1; 2 or more = BUY, -2 or less = SELL. */
+function score(ticker, closes, vix) {
+  const close = lastOf(closes);
+  const sma50 = average(closes.slice(-50));
+  const sma200 = average(closes.slice(-200));
+  const move20 = (close / closes[closes.length - 21] - 1) * 100;
+  const rsi = calcRsi(closes, 14);
+  const isCrypto = ticker.endsWith('-USD');
+
+  let total = 0;
+  if (close > sma200 && sma50 > sma200) total += 1;      // uptrend
+  if (close < sma200 && sma50 < sma200) total -= 1;      // downtrend
+  if (move20 > 2) total += 1;                            // momentum
+  if (move20 < -2) total -= 1;
+  if (rsi < 30) total += 1;                              // oversold
+  if (rsi > 70) total -= 1;                              // overbought
+  if (!isCrypto && vix !== null && vix > 30) total -= 1; // market fear
+
+  const signal = total >= 2 ? 'BUY' : total <= -2 ? 'SELL' : 'HOLD';
+  return { close: close, sma50: sma50, sma200: sma200, move20: move20, rsi: rsi, score: total, signal: signal };
+}
+
+/** Simple-average RSI, same method as the old Python app. */
+function calcRsi(closes, period) {
+  let gain = 0, loss = 0;
+  for (let i = closes.length - period; i < closes.length; i++) {
+    const diff = closes[i] - closes[i - 1];
+    if (diff > 0) gain += diff; else loss -= diff;
+  }
+  if (loss === 0) return gain === 0 ? 50 : 100;
+  return 100 - 100 / (1 + gain / loss);
+}
+
+function sendMail(subject, body) {
+  const html = '<pre style="font-size:13px">' + body.replace(/&/g, '&amp;').replace(/</g, '&lt;') + '</pre>';
+  MailApp.sendEmail(Session.getEffectiveUser().getEmail(), subject, body, { htmlBody: html });
+}
+
+function average(a) { return a.reduce((s, x) => s + x, 0) / a.length; }
+function lastOf(a) { return a[a.length - 1]; }
+function pad(s, n) { return (String(s) + ' '.repeat(n)).slice(0, n); }
