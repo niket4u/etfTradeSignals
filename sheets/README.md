@@ -32,6 +32,11 @@ It buys on BUY and sells to cash on SELL, at the next day's close. HOLD changes 
 - Fees, taxes, dividends and interest on cash are ignored. The AI view is not tested.
 - Past results don't predict future ones. Tuning rules to fit the past makes them look better than they are.
 
+## Compare rules
+Run `compareRules`, then look at the `Compare` tab. It tests the current rules, two
+alternatives and buy and hold, before and after 2022, with 0.1% cost per trade.
+The summary is at the top. It does not change what the daily email uses.
+
 ## Rules
 | Rule | +1 | -1 |
 |---|---|---|
