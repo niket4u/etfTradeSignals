@@ -11,6 +11,10 @@ Emails BUY/SELL/HOLD signals each weekday morning. No Pi or server needed.
 `setup` adds the `Tickers` and `History` tabs and schedules the run for about
 8 AM New York time. To change tickers, edit the `Tickers` tab (crypto ends in `-USD`).
 
+## Holdings
+On the `Tickers` tab, fill in `Shares` and `Avg cost` (per share) for what you own.
+The email then shows each holding's value and gain or loss. Leave blank if you don't own it.
+
 ## Rules
 | Rule | +1 | -1 |
 |---|---|---|

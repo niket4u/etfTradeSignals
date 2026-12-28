@@ -7,15 +7,17 @@ const TIMEZONE = 'America/New_York';
 const RUN_HOUR = 8;
 const DEFAULT_TICKERS = ['SPY', 'QQQ', 'IWM', 'GLD', 'TLT', 'XLE', 'ARKK', 'SOXX', 'TQQQ',
                          'BTC-USD', 'ETH-USD', 'SOL-USD', 'BNB-USD'];
+const TICKER_HEADERS = ['Ticker', 'Shares', 'Avg cost'];
 const HEADERS = ['Price date', 'Ticker', 'Close', 'RSI', '50-day avg', '200-day avg',
                  '20-day %', 'VIX', 'Score', 'Signal'];
 
 function setup() {
   const ss = SpreadsheetApp.getActive();
   if (!ss.getSheetByName('Tickers')) {
-    const rows = [['Ticker']].concat(DEFAULT_TICKERS.map(t => [t]));
-    ss.insertSheet('Tickers').getRange(1, 1, rows.length, 1).setValues(rows);
+    const rows = [TICKER_HEADERS].concat(DEFAULT_TICKERS.map(t => [t, '', '']));
+    ss.insertSheet('Tickers').getRange(1, 1, rows.length, TICKER_HEADERS.length).setValues(rows);
   }
+  addTickerHeaders(ss);
   if (!ss.getSheetByName('History')) {
     const h = ss.insertSheet('History');
     h.getRange('A:A').setNumberFormat('@');   // keep dates as text
@@ -25,6 +27,11 @@ function setup() {
   ScriptApp.getProjectTriggers().forEach(t => ScriptApp.deleteTrigger(t));
   ScriptApp.newTrigger('scheduledRun').timeBased()
     .everyDays(1).atHour(RUN_HOUR).inTimezone(TIMEZONE).create();
+}
+
+/** Writes the column titles, so a sheet made earlier gets the new columns too. */
+function addTickerHeaders(ss) {
+  ss.getSheetByName('Tickers').getRange(1, 1, 1, TICKER_HEADERS.length).setValues([TICKER_HEADERS]);
 }
 
 function scheduledRun() {
@@ -43,8 +50,13 @@ function runDaily() {
 
 function buildAndSend() {
   const ss = SpreadsheetApp.getActive();
-  const tickers = ss.getSheetByName('Tickers').getDataRange().getValues()
-    .slice(1).map(r => String(r[0]).trim().toUpperCase()).filter(String);
+  addTickerHeaders(ss);
+  // One object per row of the Tickers tab: symbol, shares held, average cost per share
+  const rows = ss.getSheetByName('Tickers').getDataRange().getValues().slice(1)
+    .map(r => ({ ticker: String(r[0]).trim().toUpperCase(), shares: Number(r[1]) || 0, cost: Number(r[2]) || 0 }))
+    .filter(r => r.ticker);
+  const holdings = [];
+  let totalValue = 0, totalCost = 0, totalValueWithCost = 0;
   const history = ss.getSheetByName('History');
   const past = history.getDataRange().getValues().slice(1);
   const failures = [], changes = [], lines = [], newRows = [];
@@ -56,7 +68,7 @@ function buildAndSend() {
     failures.push('VIX: ' + e.message);
   }
 
-  tickers.forEach(ticker => {
+  rows.forEach(({ ticker, shares, cost }) => {
     try {
       const bars = fetchCloses(ticker);
       const r = score(ticker, bars.map(b => b.close), vix);
@@ -76,8 +88,20 @@ function buildAndSend() {
       }
       lines.push(pad(ticker, 9) + pad(r.signal, 6) + pad(r.close.toFixed(2), 11) +
                  'RSI ' + r.rsi.toFixed(0) + ', 20d ' + r.move20.toFixed(1) + '%');
+
+      if (shares > 0) {
+        const value = shares * r.close;
+        totalValue += value;
+        let line = pad(ticker, 9) + pad(r.signal, 6) + shares + ' x ' + r.close.toFixed(2) + ' = ' + money(value);
+        if (cost > 0) {
+          totalCost += shares * cost;
+          totalValueWithCost += value;
+          line += ', gain ' + gain(value, shares * cost);
+        }
+        holdings.push(line);
+      }
     } catch (e) {
-      failures.push(ticker + ': ' + e.message);
+      failures.push(ticker + ': ' + e.message + (shares > 0 ? ' (you hold this, so it is left out of the totals)' : ''));
     }
   });
 
@@ -85,8 +109,14 @@ function buildAndSend() {
     history.getRange(history.getLastRow() + 1, 1, newRows.length, HEADERS.length).setValues(newRows);
   }
 
+  if (holdings.length) {
+    holdings.push('Total value: ' + money(totalValue));
+    if (totalCost > 0) holdings.push('Gain where cost is entered: ' + gain(totalValueWithCost, totalCost));
+  }
+
   const body = [
     'CHANGES SINCE LAST RUN', changes.length ? changes.join('\n') : 'None', '',
+    'MY HOLDINGS', holdings.length ? holdings.join('\n') : 'None entered on the Tickers tab', '',
     'SIGNALS (VIX ' + (vix === null ? 'unavailable' : vix.toFixed(1)) + ')', lines.join('\n'), '',
     'PROBLEMS', failures.length ? failures.join('\n') : 'None - all data fetched', '',
     'History: ' + ss.getUrl()
@@ -152,6 +182,8 @@ function sendMail(subject, body) {
   MailApp.sendEmail(Session.getEffectiveUser().getEmail(), subject, body, { htmlBody: html });
 }
 
+function money(n) { return (n < 0 ? '-$' : '$') + Math.abs(n).toFixed(2).replace(/\B(?=(\d{3})+(?!\d))/g, ','); }
+function gain(value, cost) { return money(value - cost) + ' (' + ((value / cost - 1) * 100).toFixed(1) + '%)'; }
 function average(a) { return a.reduce((s, x) => s + x, 0) / a.length; }
 function lastOf(a) { return a[a.length - 1]; }
 function pad(s, n) { return (String(s) + ' '.repeat(n)).slice(0, n); }
