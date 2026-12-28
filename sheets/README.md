@@ -1,6 +1,6 @@
 # Google Sheets version
 
-Emails BUY/SELL/HOLD signals each weekday morning. No Pi or server needed.
+Emails a trend signal for each ticker every weekday morning. No Pi or server needed.
 
 ## Setup
 1. Create a new Google Sheet.
@@ -16,13 +16,37 @@ On the `Tickers` tab, fill in `Shares` and `Avg cost` (per share) for what you o
 The email then shows each holding's value and gain or loss. Leave blank if you don't own it.
 
 ## AI market pulse (optional)
-Gemini reads recent headlines and indicators and adds a second opinion. It never changes BUY/SELL/HOLD.
+Gemini reads recent headlines and indicators and adds a second opinion. It never changes the signal.
 1. Get a key at https://aistudio.google.com (Get API key). Use a project without billing to stay free.
 2. In Apps Script: Project Settings (gear) > Script Properties > add `GEMINI_API_KEY`.
 
 Don't paste the key into the code. Your holdings are not sent to Gemini.
 
-## Rules
+## Backtest
+In Apps Script, run `backtest`, then look at the `Backtest` tab.
+
+It buys on BUY and sells to cash on SELL, at the next day's close. HOLD changes nothing.
+
+- The rules add value only if they beat **Buy and hold**, or fall much less for a similar return.
+- **20 days after BUY** should be higher than **after any day**; **after SELL** should be lower.
+- Fees, taxes, dividends and interest on cash are ignored. The AI view is not tested.
+- Past results don't predict future ones. Tuning rules to fit the past makes them look better than they are.
+
+## Compare rules
+Run `compareRules`, then look at the `Compare` tab. It tests the current rules, two
+alternatives and buy and hold, before and after 2022, with 0.1% cost per trade.
+The summary is at the top. It does not change what the daily email uses.
+
+## What the email shows
+| | Above the 200-day average | Below |
+|---|---|---|
+| Crypto | BUY | SELL |
+| ETFs | ABOVE (information only) | BELOW |
+
+Why: in `compareRules`, no rule beat buy and hold on ETFs. For crypto, trend only had the
+smallest worst drop both before and after 2022 (still large). Taxes are not counted.
+
+## Old score rules (used by `backtest` and the `Score` column)
 | Rule | +1 | -1 |
 |---|---|---|
 | Trend | price and 50-day average above 200-day | both below |

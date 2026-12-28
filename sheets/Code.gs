@@ -77,6 +77,7 @@ function buildAndSend() {
     try {
       const bars = fetchCloses(ticker);
       const r = score(ticker, bars.map(b => b.close), vix);
+      r.signal = trendSignal(ticker, r);
       const date = lastOf(bars).date;
 
       const ageDays = (Date.now() - new Date(date).getTime()) / 86400000;
@@ -86,7 +87,9 @@ function buildAndSend() {
                    move20Percent: Number(r.move20.toFixed(1)), headlines: fetchHeadlines(ticker) });
 
       const earlier = past.filter(p => p[1] === ticker && String(p[0]) < date);
-      const previous = earlier.length ? lastOf(earlier)[9] : null;
+      let previous = earlier.length ? lastOf(earlier)[9] : null;
+      // ignore signals recorded under the old score rules
+      if (previous === 'HOLD' || (!isCrypto(ticker) && (previous === 'BUY' || previous === 'SELL'))) previous = null;
       if (previous && previous !== r.signal) changes.push(ticker + ': ' + previous + ' -> ' + r.signal);
 
       // Only record each price date once, even if you run it twice
@@ -95,7 +98,8 @@ function buildAndSend() {
                       vix === null ? '' : vix, r.score, r.signal, '', '']);
       }
       lines.push(pad(ticker, 9) + pad(r.signal, 6) + pad(r.close.toFixed(2), 11) +
-                 'RSI ' + r.rsi.toFixed(0) + ', 20d ' + r.move20.toFixed(1) + '%');
+                 'vs 200-day ' + ((r.close / r.sma200 - 1) * 100).toFixed(1) + '%, RSI ' +
+                 r.rsi.toFixed(0) + ', 20d ' + r.move20.toFixed(1) + '%');
 
       if (shares > 0) {
         const value = shares * r.close;
@@ -140,7 +144,9 @@ function buildAndSend() {
     'CHANGES SINCE LAST RUN', changes.length ? changes.join('\n') : 'None', '',
     'MARKET PULSE (AI opinion, can be wrong)', ai ? aiText(ai, forAi) : 'Not available', '',
     'MY HOLDINGS', holdings.length ? holdings.join('\n') : 'None entered on the Tickers tab', '',
-    'SIGNALS (VIX ' + (vix === null ? 'unavailable' : vix.toFixed(1)) + ')', lines.join('\n'), '',
+    'SIGNALS (VIX ' + (vix === null ? 'unavailable' : vix.toFixed(1)) + ')', lines.join('\n'),
+    'Crypto: BUY = above the 200-day average, SELL = below.',
+    'ETFs: ABOVE / BELOW is information only. No tested rule beat buy and hold.', '',
     'PROBLEMS', failures.length ? failures.join('\n') : 'None - all data fetched', '',
     'History: ' + ss.getUrl()
   ].join('\n');
@@ -151,9 +157,9 @@ function buildAndSend() {
 }
 
 /** Daily closing prices from Yahoo (unofficial, no key needed). Completed days only. */
-function fetchCloses(ticker) {
+function fetchCloses(ticker, range) {
   const url = 'https://query1.finance.yahoo.com/v8/finance/chart/' +
-              encodeURIComponent(ticker) + '?range=2y&interval=1d';
+              encodeURIComponent(ticker) + '?range=' + (range || '2y') + '&interval=1d';
   const response = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
   if (response.getResponseCode() !== 200) throw new Error('price fetch failed, HTTP ' + response.getResponseCode());
 
@@ -165,6 +171,186 @@ function fetchCloses(ticker) {
     .filter(b => b.close !== null && b.date < today);
   if (bars.length < 200) throw new Error('only ' + bars.length + ' days of prices (need 200)');
   return bars;
+}
+
+/**
+ * Run by hand. Replays the rules on up to 10 years of prices and fills the Backtest tab.
+ * A signal is acted on at the NEXT day's close: buy on BUY, sell to cash on SELL,
+ * no change on HOLD. Ignores fees, taxes, dividends and interest on cash.
+ */
+function backtest() {
+  const ss = SpreadsheetApp.getActive();
+  const tickers = ss.getSheetByName('Tickers').getDataRange().getValues().slice(1)
+    .map(r => String(r[0]).trim().toUpperCase()).filter(String);
+  const vixByDate = {};
+  fetchCloses('^VIX', '10y').forEach(b => { vixByDate[b.date] = b.close; });
+
+  const table = [['Ticker', 'Tested from', 'Days', 'Rules return', 'Buy and hold return',
+                  'Rules worst drop', 'Buy and hold worst drop', '% of days invested',
+                  '20 days after BUY', '20 days after SELL', '20 days after any day']];
+  const problems = [];
+  tickers.forEach(ticker => {
+    try {
+      table.push(backtestOne(ticker, fetchCloses(ticker, '10y'), vixByDate));
+    } catch (e) {
+      problems.push([ticker + ': ' + e.message]);
+    }
+  });
+
+  const sheet = ss.getSheetByName('Backtest') || ss.insertSheet('Backtest');
+  sheet.clear();
+  sheet.getRange(1, 1, table.length, table[0].length).setValues(table);
+  if (table.length > 1) sheet.getRange(2, 4, table.length - 1, 8).setNumberFormat('0.0%');
+  sheet.setFrozenRows(1);
+  if (problems.length) sheet.getRange(table.length + 2, 1, problems.length, 1).setValues(problems);
+}
+
+function backtestOne(ticker, bars, vixByDate) {
+  const closes = bars.map(b => b.close);
+  const start = 199;                       // first day with a 200-day average
+  if (closes.length < start + 30) throw new Error('not enough history to backtest');
+
+  const signals = [];
+  let vix = null;
+  for (let i = start; i < closes.length; i++) {
+    if (vixByDate[bars[i].date] !== undefined) vix = vixByDate[bars[i].date];
+    signals[i] = score(ticker, closes.slice(i - start, i + 1), vix).signal;
+  }
+
+  // Money: 1 = what you started with
+  let rules = 1, hold = 1, rulesPeak = 1, holdPeak = 1, rulesDrop = 0, holdDrop = 0;
+  let invested = false, daysIn = 0, days = 0;
+  for (let i = start + 2; i < closes.length; i++) {
+    // signal from day i-2, traded at the close of day i-1, earns the move to day i
+    if (signals[i - 2] === 'BUY') invested = true;
+    if (signals[i - 2] === 'SELL') invested = false;
+    const change = closes[i] / closes[i - 1];
+    if (invested) { rules *= change; daysIn++; }
+    hold *= change;
+    days++;
+    rulesPeak = Math.max(rulesPeak, rules);
+    holdPeak = Math.max(holdPeak, hold);
+    rulesDrop = Math.min(rulesDrop, rules / rulesPeak - 1);
+    holdDrop = Math.min(holdDrop, hold / holdPeak - 1);
+  }
+
+  // Average price move over the 20 trading days after each kind of signal
+  const after = { BUY: [], SELL: [], ANY: [] };
+  for (let i = start; i + 21 < closes.length; i++) {
+    const move = closes[i + 21] / closes[i + 1] - 1;
+    after.ANY.push(move);
+    if (after[signals[i]]) after[signals[i]].push(move);
+  }
+  const avg = a => a.length ? average(a) : '';
+
+  return [ticker, bars[start + 1].date, days, rules - 1, hold - 1, rulesDrop, holdDrop,
+          daysIn / days, avg(after.BUY), avg(after.SELL), avg(after.ANY)];
+}
+
+// ---- Rule comparison (run compareRules by hand) ----
+const SPLIT_DATE = '2022-01-01';
+const TRADE_COST = 0.001;   // 0.1% each time you move in or out
+
+// Each rule answers BUY, SELL or HOLD for one day. x = that day's indicators.
+const RULES = {
+  'Old score rules': x => x.current,
+  'Trend only': x => x.close > x.sma200 ? 'BUY' : 'SELL',
+  'Buy the dip': x => {
+    if (x.rsi < 30 || (x.close > x.sma200 && x.sma50 > x.sma200)) return 'BUY';
+    return x.close < x.sma200 && x.sma50 < x.sma200 ? 'SELL' : 'HOLD';
+  },
+  'Buy and hold': x => 'BUY'
+};
+
+function compareRules() {
+  const ss = SpreadsheetApp.getActive();
+  const tickers = ss.getSheetByName('Tickers').getDataRange().getValues().slice(1)
+    .map(r => String(r[0]).trim().toUpperCase()).filter(String);
+  const vixByDate = {};
+  fetchCloses('^VIX', '10y').forEach(b => { vixByDate[b.date] = b.close; });
+
+  const detail = [['Ticker', 'Period', 'Rule', 'Return per year', 'Worst drop', 'Trades']];
+  const problems = [];
+  tickers.forEach(ticker => {
+    try {
+      compareOne(ticker, fetchCloses(ticker, '10y'), vixByDate).forEach(r => detail.push(r));
+    } catch (e) {
+      problems.push([ticker + ': ' + e.message]);
+    }
+  });
+
+  // Summary: the middle (median) ticker, so one huge crypto gain can't dominate
+  const summary = [['Group', 'Period', 'Rule', 'Typical return per year', 'Typical worst drop', 'Beat buy and hold']];
+  ['ETFs', 'Crypto'].forEach(group => {
+    ['Before ' + SPLIT_DATE, 'From ' + SPLIT_DATE].forEach(period => {
+      const rows = detail.slice(1).filter(r => r[1] === period && r[0].endsWith('-USD') === (group === 'Crypto'));
+      if (!rows.length) return;
+      const holdReturn = {};
+      rows.filter(r => r[2] === 'Buy and hold').forEach(r => { holdReturn[r[0]] = r[3]; });
+      Object.keys(RULES).forEach(name => {
+        const mine = rows.filter(r => r[2] === name);
+        const beat = mine.filter(r => r[3] > holdReturn[r[0]]).length;
+        summary.push([group, period, name, median(mine.map(r => r[3])), median(mine.map(r => r[4])),
+                      name === 'Buy and hold' ? '-' : beat + ' of ' + mine.length]);
+      });
+    });
+  });
+
+  const sheet = ss.getSheetByName('Compare') || ss.insertSheet('Compare');
+  sheet.clear();
+  sheet.getRange(1, 1, summary.length, 6).setValues(summary);
+  if (summary.length > 1) sheet.getRange(2, 4, summary.length - 1, 2).setNumberFormat('0.0%');
+  const top = summary.length + 2;
+  sheet.getRange(top, 1, detail.length, 6).setValues(detail);
+  if (detail.length > 1) sheet.getRange(top + 1, 4, detail.length - 1, 2).setNumberFormat('0.0%');
+  if (problems.length) sheet.getRange(top + detail.length + 1, 1, problems.length, 1).setValues(problems);
+}
+
+function compareOne(ticker, bars, vixByDate) {
+  const closes = bars.map(b => b.close);
+  const start = 199;
+  if (closes.length < start + 60) throw new Error('not enough history to compare');
+
+  const days = [];
+  let vix = null;
+  for (let i = start; i < closes.length; i++) {
+    if (vixByDate[bars[i].date] !== undefined) vix = vixByDate[bars[i].date];
+    const r = score(ticker, closes.slice(i - start, i + 1), vix);
+    days[i] = { close: r.close, sma50: r.sma50, sma200: r.sma200, rsi: r.rsi, current: r.signal };
+  }
+
+  const perYear = ticker.endsWith('-USD') ? 365 : 252;
+  const out = [];
+  Object.keys(RULES).forEach(name => {
+    const periods = {};
+    periods['Before ' + SPLIT_DATE] = newTally();
+    periods['From ' + SPLIT_DATE] = newTally();
+    let invested = name === 'Buy and hold';
+    for (let i = start + 2; i < closes.length; i++) {
+      const signal = RULES[name](days[i - 2]);          // acted on at the next day's close
+      const was = invested;
+      if (signal === 'BUY') invested = true;
+      if (signal === 'SELL') invested = false;
+      const t = periods[(bars[i].date < SPLIT_DATE ? 'Before ' : 'From ') + SPLIT_DATE];
+      if (invested !== was) { t.value *= 1 - TRADE_COST; t.trades++; }
+      if (invested) t.value *= closes[i] / closes[i - 1];
+      t.days++;
+      t.peak = Math.max(t.peak, t.value);
+      t.drop = Math.min(t.drop, t.value / t.peak - 1);
+    }
+    Object.keys(periods).forEach(period => {
+      const t = periods[period];
+      if (t.days < 60) return;                          // too short to mean anything
+      out.push([ticker, period, name, Math.pow(t.value, perYear / t.days) - 1, t.drop, t.trades]);
+    });
+  });
+  return out;
+}
+
+function newTally() { return { value: 1, peak: 1, drop: 0, days: 0, trades: 0 }; }
+function median(a) {
+  const s = a.slice().sort((x, y) => x - y), m = Math.floor(s.length / 2);
+  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
 }
 
 /** Latest Yahoo headlines for one ticker. An empty list if none can be read. */
@@ -223,15 +409,23 @@ function aiText(ai, data) {
   return ai.pulse + '\n\n' + lines.join('\n');
 }
 
-/** The rules. Each adds +1 or -1; 2 or more = BUY, -2 or less = SELL. */
+function isCrypto(ticker) { return ticker.endsWith('-USD'); }
+
+/** What the daily email shows: the 200-day trend. */
+function trendSignal(ticker, r) {
+  const above = r.close > r.sma200;
+  if (isCrypto(ticker)) return above ? 'BUY' : 'SELL';
+  return above ? 'ABOVE' : 'BELOW';
+}
+
+/** The old score rules. Each adds +1 or -1; 2 or more = BUY, -2 or less = SELL.
+ * Kept for backtest and compareRules; the Score column records it. */
 function score(ticker, closes, vix) {
   const close = lastOf(closes);
   const sma50 = average(closes.slice(-50));
   const sma200 = average(closes.slice(-200));
   const move20 = (close / closes[closes.length - 21] - 1) * 100;
   const rsi = calcRsi(closes, 14);
-  const isCrypto = ticker.endsWith('-USD');
-
   let total = 0;
   if (close > sma200 && sma50 > sma200) total += 1;      // uptrend
   if (close < sma200 && sma50 < sma200) total -= 1;      // downtrend
@@ -239,7 +433,7 @@ function score(ticker, closes, vix) {
   if (move20 < -2) total -= 1;
   if (rsi < 30) total += 1;                              // oversold
   if (rsi > 70) total -= 1;                              // overbought
-  if (!isCrypto && vix !== null && vix > 30) total -= 1; // market fear
+  if (!isCrypto(ticker) && vix !== null && vix > 30) total -= 1; // market fear
 
   const signal = total >= 2 ? 'BUY' : total <= -2 ? 'SELL' : 'HOLD';
   return { close: close, sma50: sma50, sma200: sma200, move20: move20, rsi: rsi, score: total, signal: signal };
