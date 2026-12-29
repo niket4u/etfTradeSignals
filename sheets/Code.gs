@@ -65,6 +65,7 @@ function buildAndSend() {
   const forAi = [];  // what Gemini gets to see. Never your holdings.
   const past = history.getDataRange().getValues().slice(1);
   const failures = [], changes = [], lines = [], newRows = [];
+  const mail = { changes: [], signals: [], holdings: [] };  // same facts, for the email tables
 
   let vix = null;
   try {
@@ -90,7 +91,10 @@ function buildAndSend() {
       let previous = earlier.length ? lastOf(earlier)[9] : null;
       // ignore signals recorded under the old score rules
       if (previous === 'HOLD' || (!isCrypto(ticker) && (previous === 'BUY' || previous === 'SELL'))) previous = null;
-      if (previous && previous !== r.signal) changes.push(ticker + ': ' + previous + ' -> ' + r.signal);
+      if (previous && previous !== r.signal) {
+        changes.push(ticker + ': ' + previous + ' -> ' + r.signal);
+        mail.changes.push({ ticker: ticker, from: previous, to: r.signal });
+      }
 
       // Only record each price date once, even if you run it twice
       if (!past.some(p => p[1] === ticker && String(p[0]) === date)) {
@@ -100,6 +104,8 @@ function buildAndSend() {
       lines.push(pad(ticker, 9) + pad(r.signal, 6) + pad(r.close.toFixed(2), 11) +
                  'vs 200-day ' + ((r.close / r.sma200 - 1) * 100).toFixed(1) + '%, RSI ' +
                  r.rsi.toFixed(0) + ', 20d ' + r.move20.toFixed(1) + '%');
+      mail.signals.push({ ticker: ticker, date: date, signal: r.signal, close: r.close,
+                          vs200: (r.close / r.sma200 - 1) * 100, rsi: r.rsi, move20: r.move20 });
 
       if (shares > 0) {
         const value = shares * r.close;
@@ -111,6 +117,8 @@ function buildAndSend() {
           line += ', gain ' + gain(value, shares * cost);
         }
         holdings.push(line);
+        mail.holdings.push({ ticker: ticker, signal: r.signal, shares: shares,
+                             value: value, cost: shares * cost });
       }
     } catch (e) {
       failures.push(ticker + ': ' + e.message + (shares > 0 ? ' (you hold this, so it is left out of the totals)' : ''));
@@ -153,7 +161,12 @@ function buildAndSend() {
 
   const subject = 'ETF Signals - ' + changes.length + ' change(s)' +
                   (failures.length ? ' - ' + failures.length + ' PROBLEM(S)' : '');
-  sendMail(subject, body);
+  mail.vix = vix;
+  mail.ai = ai;
+  mail.failures = failures;
+  mail.url = ss.getUrl();
+  mail.totals = { value: totalValue, cost: totalCost, valueWithCost: totalValueWithCost };
+  sendMail(subject, body, emailHtml(mail));
 }
 
 /** Daily closing prices from Yahoo (unofficial, no key needed). Completed days only. */
@@ -450,9 +463,102 @@ function calcRsi(closes, period) {
   return 100 - 100 / (1 + gain / loss);
 }
 
-function sendMail(subject, body) {
-  const html = '<pre style="font-size:13px">' + body.replace(/&/g, '&amp;').replace(/</g, '&lt;') + '</pre>';
+/** body = plain text. html is optional; without it the plain text is shown as is. */
+function sendMail(subject, body, html) {
+  html = html || '<pre style="font-size:13px">' + esc(body) + '</pre>';
   MailApp.sendEmail(Session.getEffectiveUser().getEmail(), subject, body, { htmlBody: html });
+}
+
+// ---- Email layout. Styles sit on each tag because Gmail drops most other CSS. ----
+const GREEN = '#137333', RED = '#b3261e', GREY = '#5f6368';
+
+function emailHtml(m) {
+  const etfs = m.signals.filter(s => !isCrypto(s.ticker));
+  const crypto = m.signals.filter(s => isCrypto(s.ticker));
+  const parts = [];
+
+  if (m.failures.length) {
+    parts.push(section('Problems', '', table(['What went wrong'], m.failures.map(f => [colored(f, RED)]))));
+  }
+
+  parts.push(section('Changes since last run', '', m.changes.length
+    ? table(['Ticker', 'Was', 'Now'], m.changes.map(c => [bold(c.ticker), badge(c.from), badge(c.to)]))
+    : note('None')));
+
+  parts.push(section('My holdings', '', m.holdings.length
+    ? table(['Ticker', 'Signal', '#Shares', '#Value', '#Gain'], holdingRows(m))
+    : note('None entered on the Tickers tab')));
+
+  if (crypto.length) {
+    parts.push(section('Crypto signals', 'Prices as of ' + latestDate(crypto), signalTable(crypto) +
+      note('BUY = above the 200-day average, SELL = below.')));
+  }
+  if (etfs.length) {
+    parts.push(section('ETF trend', 'Prices as of ' + latestDate(etfs), signalTable(etfs) +
+      note('ABOVE / BELOW the 200-day average is information only. No tested rule beat buy and hold.')));
+  }
+
+  parts.push(section('Market pulse', 'AI opinion, can be wrong', m.ai
+    ? '<p style="margin:0 0 10px;line-height:1.5">' + esc(m.ai.pulse) + '</p>' +
+      table(['Ticker', 'View', 'Reason'], m.signals.map(s => {
+        const v = m.ai.views[s.ticker];
+        return v ? [bold(s.ticker), badge(v.view), esc(v.reason)] : [bold(s.ticker), 'No view', ''];
+      }))
+    : note('Not available')));
+
+  return '<div style="font-family:Arial,sans-serif;font-size:14px;color:#202124;max-width:680px">' +
+    '<h1 style="font-size:20px;margin:0 0 4px">ETF Signals</h1>' +
+    '<div style="color:' + GREY + '">' + m.changes.length + ' change(s) &middot; ' +
+    m.failures.length + ' problem(s) &middot; VIX ' + (m.vix === null ? 'unavailable' : m.vix.toFixed(1)) + '</div>' +
+    parts.join('') +
+    '<p style="margin:24px 0 0"><a href="' + esc(m.url) + '">Open the sheet and history</a></p></div>';
+}
+
+function signalTable(list) {
+  return table(['Ticker', 'Signal', '#Close', '#vs 200-day', '#20-day', '#RSI'], list.map(s =>
+    [bold(s.ticker), badge(s.signal), money(s.close), percent(s.vs200), percent(s.move20), s.rsi.toFixed(0)]));
+}
+
+function holdingRows(m) {
+  const gainCell = (value, cost) => cost > 0 ? colored(gain(value, cost), value >= cost ? GREEN : RED) : '-';
+  const rows = m.holdings.map(h =>
+    [bold(h.ticker), badge(h.signal), String(h.shares), money(h.value), gainCell(h.value, h.cost)]);
+  rows.push([bold('Total'), '', '', bold(money(m.totals.value)), gainCell(m.totals.valueWithCost, m.totals.cost)]);
+  // the total gain covers only the rows with a cost, so say so when some have none
+  if (m.totals.cost > 0 && m.holdings.some(h => !h.cost)) {
+    rows[rows.length - 1][4] += '<br><span style="font-size:12px;color:' + GREY + '">where cost is entered</span>';
+  }
+  return rows;
+}
+
+function section(title, subtitle, content) {
+  return '<h2 style="font-size:16px;margin:24px 0 8px">' + esc(title) +
+    (subtitle ? ' <span style="font-size:12px;font-weight:normal;color:' + GREY + '">' + esc(subtitle) + '</span>' : '') +
+    '</h2>' + content;
+}
+
+/** Cells are HTML. A # in front of a column title means: line that column up on the right. */
+function table(titles, rows) {
+  const cell = (tag, text, i, style) => '<' + tag + ' style="padding:7px 8px;border-bottom:1px solid #dadce0;text-align:' +
+    (titles[i][0] === '#' ? 'right' : 'left') + ';' + style + '">' + text + '</' + tag + '>';
+  return '<table style="border-collapse:collapse;width:100%;font-size:13px"><tr>' +
+    titles.map((t, i) => cell('th', esc(t.replace('#', '')), i, 'background:#f1f3f4;color:#3c4043')).join('') + '</tr>' +
+    rows.map(r => '<tr>' + r.map((c, i) => cell('td', c, i, '')).join('') + '</tr>').join('') + '</table>';
+}
+
+/** Green or red for BUY/SELL and AI views. Grey for ABOVE/BELOW, which are not advice. */
+function badge(text) {
+  const color = { BUY: GREEN, Bullish: GREEN, SELL: RED, Bearish: RED }[text] || GREY;
+  return '<b style="color:' + color + '">' + esc(text) + '</b>';
+}
+
+function percent(n) { return colored((n > 0 ? '+' : '') + n.toFixed(1) + '%', n < 0 ? RED : GREEN); }
+function colored(text, color) { return '<span style="color:' + color + '">' + esc(text) + '</span>'; }
+function bold(text) { return '<b>' + esc(text) + '</b>'; }
+function note(text) { return '<p style="margin:6px 0 0;font-size:12px;color:' + GREY + '">' + esc(text) + '</p>'; }
+function latestDate(list) { return list.map(s => s.date).sort().pop(); }
+function esc(s) {
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 
 function money(n) { return (n < 0 ? '-$' : '$') + Math.abs(n).toFixed(2).replace(/\B(?=(\d{3})+(?!\d))/g, ','); }
