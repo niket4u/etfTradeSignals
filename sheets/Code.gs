@@ -7,9 +7,11 @@ const TIMEZONE = 'America/New_York';
 const RUN_HOUR = 8;
 // Free-tier model. If Google retires the name, change it here.
 const GEMINI_MODEL = 'gemini-flash-lite-latest';
-const DEFAULT_TICKERS = ['SPY', 'QQQ', 'IWM', 'GLD', 'TLT', 'XLE', 'ARKK', 'SOXX', 'TQQQ',
-                         'BTC-USD', 'ETH-USD', 'SOL-USD', 'BNB-USD'];
-const TICKER_HEADERS = ['Ticker', 'Shares', 'Avg cost'];
+const DEFAULT_TICKERS = ['SPY', 'QQQ', 'IWM', 'GLD', 'TLT', 'XLE', 'ARKK', 'SOXX', 'TQQQ', 'IBIT',
+                         'XLB', 'XLF', 'XLI', 'XLK', 'XLP', 'XLU', 'XLV', 'XLY'];
+const TICKER_HEADERS = ['Ticker'];                          // Tickers tab: the ETFs to scan
+const HOLDING_HEADERS = ['Ticker', 'Shares', 'Avg cost'];   // Holdings tab: what you own, stocks too
+const TRADES_FIRST_ROW = 11;                                // Trades tab: first paper trade
 const HEADERS = ['Price date', 'Ticker', 'Close', 'RSI', '50-day avg', '200-day avg',
                  '20-day %', 'VIX', 'Score', 'Signal',
                  'AI view', 'AI reason'];
@@ -17,17 +19,22 @@ const HEADERS = ['Price date', 'Ticker', 'Close', 'RSI', '50-day avg', '200-day 
 function setup() {
   const ss = SpreadsheetApp.getActive();
   if (!ss.getSheetByName('Tickers')) {
-    const rows = [TICKER_HEADERS].concat(DEFAULT_TICKERS.map(t => [t, '', '']));
+    const rows = [TICKER_HEADERS].concat(DEFAULT_TICKERS.map(t => [t]));
     ss.insertSheet('Tickers').getRange(1, 1, rows.length, TICKER_HEADERS.length).setValues(rows);
   }
   addTickerHeaders(ss);
+  if (!ss.getSheetByName('Holdings')) {
+    ss.insertSheet('Holdings').getRange(1, 1, 1, HOLDING_HEADERS.length).setValues([HOLDING_HEADERS]);
+  }
   if (!ss.getSheetByName('History')) {
     const h = ss.insertSheet('History');
     h.getRange('A:A').setNumberFormat('@');   // keep dates as text
     h.appendRow(HEADERS);
     h.setFrozenRows(1);
   }
-  ScriptApp.getProjectTriggers().forEach(t => ScriptApp.deleteTrigger(t));
+  // the others belong to setupIdeas() in Ideas.js, so leave them alone
+  ScriptApp.getProjectTriggers().filter(t => ['ideasEdit', 'hourlyIdeas'].indexOf(t.getHandlerFunction()) < 0)
+    .forEach(t => ScriptApp.deleteTrigger(t));
   ScriptApp.newTrigger('scheduledRun').timeBased()
     .everyDays(1).atHour(RUN_HOUR).inTimezone(TIMEZONE).create();
 }
@@ -54,10 +61,9 @@ function runDaily() {
 function buildAndSend() {
   const ss = SpreadsheetApp.getActive();
   addTickerHeaders(ss);
-  // One object per row of the Tickers tab: symbol, shares held, average cost per share
-  const rows = ss.getSheetByName('Tickers').getDataRange().getValues().slice(1)
-    .map(r => ({ ticker: String(r[0]).trim().toUpperCase(), shares: Number(r[1]) || 0, cost: Number(r[2]) || 0 }))
-    .filter(r => r.ticker);
+  const tickers = ss.getSheetByName('Tickers').getDataRange().getValues().slice(1)
+    .map(r => String(r[0]).trim().toUpperCase()).filter(String);
+  const scored = {};   // today's numbers per ticker, so a holding you also scan is fetched once
   const holdings = [];
   let totalValue = 0, totalCost = 0, totalValueWithCost = 0;
   const history = ss.getSheetByName('History');
@@ -74,11 +80,12 @@ function buildAndSend() {
     failures.push('VIX: ' + e.message);
   }
 
-  rows.forEach(({ ticker, shares, cost }) => {
+  tickers.forEach(ticker => {
     try {
       const bars = fetchCloses(ticker);
       const r = score(ticker, bars.map(b => b.close), vix);
       r.signal = trendSignal(ticker, r);
+      scored[ticker] = r;
       const date = lastOf(bars).date;
 
       const ageDays = (Date.now() - new Date(date).getTime()) / 86400000;
@@ -106,24 +113,39 @@ function buildAndSend() {
                  r.rsi.toFixed(0) + ', 20d ' + r.move20.toFixed(1) + '%');
       mail.signals.push({ ticker: ticker, date: date, signal: r.signal, close: r.close,
                           vs200: (r.close / r.sma200 - 1) * 100, rsi: r.rsi, move20: r.move20 });
-
-      if (shares > 0) {
-        const value = shares * r.close;
-        totalValue += value;
-        let line = pad(ticker, 9) + pad(r.signal, 6) + shares + ' x ' + r.close.toFixed(2) + ' = ' + money(value);
-        if (cost > 0) {
-          totalCost += shares * cost;
-          totalValueWithCost += value;
-          line += ', gain ' + gain(value, shares * cost);
-        }
-        holdings.push(line);
-        mail.holdings.push({ ticker: ticker, signal: r.signal, shares: shares,
-                             value: value, cost: shares * cost });
-      }
     } catch (e) {
-      failures.push(ticker + ': ' + e.message + (shares > 0 ? ' (you hold this, so it is left out of the totals)' : ''));
+      failures.push(ticker + ': ' + e.message);
     }
   });
+
+  readHoldings(ss).forEach(({ ticker, shares, cost }) => {
+    try {
+      let r = scored[ticker];
+      if (!r) {   // owned but not scanned, such as a single stock
+        r = score(ticker, fetchCloses(ticker).map(b => b.close), vix);
+        r.signal = trendSignal(ticker, r);
+      }
+      const value = shares * r.close;
+      totalValue += value;
+      let line = pad(ticker, 9) + pad(r.signal, 6) + shares + ' x ' + r.close.toFixed(2) + ' = ' + money(value);
+      if (cost > 0) {
+        totalCost += shares * cost;
+        totalValueWithCost += value;
+        line += ', gain ' + gain(value, shares * cost);
+      }
+      holdings.push(line);
+      mail.holdings.push({ ticker: ticker, signal: r.signal, shares: shares,
+                           value: value, cost: shares * cost });
+    } catch (e) {
+      failures.push(ticker + ': ' + e.message + ' (you hold this, so it is left out of the totals)');
+    }
+  });
+
+  try {
+    mail.trades = readTrades(ss);
+  } catch (e) {
+    failures.push('Trades tab: ' + e.message);
+  }
 
   // Gemini is a second opinion only: it never changes the rule signal
   let ai = null;
@@ -151,7 +173,8 @@ function buildAndSend() {
   const body = [
     'CHANGES SINCE LAST RUN', changes.length ? changes.join('\n') : 'None', '',
     'MARKET PULSE (AI opinion, can be wrong)', ai ? aiText(ai, forAi) : 'Not available', '',
-    'MY HOLDINGS', holdings.length ? holdings.join('\n') : 'None entered on the Tickers tab', '',
+    'PAPER TRADES', mail.trades ? tradesText(mail.trades) : 'Not available', '',
+    'MY HOLDINGS', holdings.length ? holdings.join('\n') : 'None entered on the Holdings tab', '',
     'SIGNALS (VIX ' + (vix === null ? 'unavailable' : vix.toFixed(1)) + ')', lines.join('\n'),
     'Crypto: BUY = above the 200-day average, SELL = below.',
     'ETFs: ABOVE / BELOW is information only. No tested rule beat buy and hold.', '',
@@ -167,6 +190,41 @@ function buildAndSend() {
   mail.url = ss.getUrl();
   mail.totals = { value: totalValue, cost: totalCost, valueWithCost: totalValueWithCost };
   sendMail(subject, body, emailHtml(mail));
+}
+
+/** One object per row of the Holdings tab: symbol, shares held, average cost per share. */
+function readHoldings(ss) {
+  const sheet = ss.getSheetByName('Holdings');
+  if (!sheet) return [];
+  return sheet.getDataRange().getValues().slice(1)
+    .map(r => ({ ticker: String(r[0]).trim().toUpperCase(), shares: Number(r[1]) || 0, cost: Number(r[2]) || 0 }))
+    .filter(h => h.ticker && h.shares > 0);
+}
+
+/** Open paper trades and the totals. The sheet's own formulas do the sums. */
+function readTrades(ss) {
+  const sheet = ss.getSheetByName('Trades');
+  if (!sheet) return null;
+  const top = sheet.getRange('E3:E8').getValues().map(r => r[0]);
+  const count = Math.max(sheet.getLastRow() - TRADES_FIRST_ROW + 1, 1);
+  const open = sheet.getRange(TRADES_FIRST_ROW, 1, count, 17).getValues()
+    .filter(r => r[10] > 0 && r[8] === '')   // K = cost, I = date closed
+    .map(r => ({ name: r[1] + ' ' + r[2], details: String(r[3]), maxLoss: r[11], check: r[12],
+                 exitBy: r[13] instanceof Date ? Utilities.formatDate(r[13], TIMEZONE, 'MMM d') : '-',
+                 result: r[14], status: r[15] }));
+  return { open: open, atRisk: top[1], closed: top[2], account: top[4], spy: top[5] };
+}
+
+function tradeTotals(t) {
+  const amount = x => typeof x === 'number' ? money(x) : 'not available';
+  return 'At risk ' + amount(t.atRisk) + '. Closed trades ' + amount(t.closed) + '. Account ' +
+    amount(t.account) + ', same budget in SPY ' + amount(t.spy) + '.';
+}
+
+function tradesText(t) {
+  return t.open.map(o => pad(o.name, 18) + 'result ' + (typeof o.result === 'number' ? money(o.result) : '-') +
+    ', exit by ' + o.exitBy + ', ' + o.status + (o.check === 'OK' ? '' : ' (' + o.check + ')'))
+    .concat(t.open.length ? [] : ['No open trades'], tradeTotals(t)).join('\n');
 }
 
 /** Daily closing prices from Yahoo (unofficial, no key needed). Completed days only. */
@@ -485,9 +543,19 @@ function emailHtml(m) {
     ? table(['Ticker', 'Was', 'Now'], m.changes.map(c => [bold(c.ticker), badge(c.from), badge(c.to)]))
     : note('None')));
 
+  if (m.trades) {
+    parts.push(section('Paper trades', 'not real money', (m.trades.open.length
+      ? table(['Trade', '#Can lose', '#Result', 'Exit by', 'Status'], m.trades.open.map(o =>
+          [bold(o.name) + (o.details ? '<br><span style="font-size:12px;color:' + GREY + '">' + esc(o.details) + '</span>' : ''),
+           money(o.maxLoss), typeof o.result === 'number' ? colored(money(o.result), o.result < 0 ? RED : GREEN) : '-',
+           esc(o.exitBy), (o.status === 'Open' ? esc(o.status) : colored(o.status, RED)) +
+             (o.check === 'OK' ? '' : '<br>' + colored(o.check, RED))]))
+      : note('No open trades')) + note(tradeTotals(m.trades))));
+  }
+
   parts.push(section('My holdings', '', m.holdings.length
     ? table(['Ticker', 'Signal', '#Shares', '#Value', '#Gain'], holdingRows(m))
-    : note('None entered on the Tickers tab')));
+    : note('None entered on the Holdings tab')));
 
   if (crypto.length) {
     parts.push(section('Crypto signals', 'Prices as of ' + latestDate(crypto), signalTable(crypto) +

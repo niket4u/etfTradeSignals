@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html>
+<head>
+<style>
+  body { font: 16px Arial, sans-serif; color: #202124; margin: 0 auto; padding: 16px; max-width: 480px; }
+  h1 { font-size: 22px; margin: 0 0 12px; }
+  h2 { font-size: 17px; margin: 24px 0 8px; }
+  p { margin: 8px 0; }
+  .small { font-size: 14px; color: #5f6368; }
+  .button { display: block; box-sizing: border-box; width: 100%; padding: 14px; margin: 8px 0; border-radius: 8px;
+            border: 1px solid #1a73e8; background: #1a73e8; color: #fff; font: bold 16px Arial, sans-serif;
+            text-align: center; text-decoration: none; }
+  .plain { background: #fff; color: #1a73e8; }
+  button:disabled { opacity: .5; }
+  input { box-sizing: border-box; width: 100%; padding: 14px; margin: 8px 0; font-size: 18px;
+          border: 1px solid #80868b; border-radius: 8px; }
+  #message { padding: 12px; border-radius: 8px; background: #f1f3f4; }
+  #message.bad { background: #fce8e6; color: #a50e0e; }
+  .idea { border-top: 1px solid #dadce0; padding: 12px 0; }
+  [hidden] { display: none; }
+</style>
+</head>
+<body>
+<h1>E*TRADE login</h1>
+<p id="message" role="status">Checking...</p>
+
+<div id="login" hidden>
+  <h2>1. Log in</h2>
+  <a id="link" class="button" target="_blank" rel="noopener">Log in to E*TRADE</a>
+  <p class="small">This link works until <span id="until"></span>.</p>
+  <h2><label for="code">2. Paste the code</label></h2>
+  <input id="code" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false">
+  <button id="send" class="button">Finish login</button>
+  <button id="fresh" class="button plain">Get a new link</button>
+</div>
+
+<div id="done" hidden>
+  <h2>Trade ideas</h2>
+  <div id="ideas"></div>
+  <div id="notes"></div>
+  <button id="check" class="button">Check again now</button>
+</div>
+
+<script>
+  const el = id => document.getElementById(id);
+
+  function say(text, bad) {
+    el('message').textContent = text;
+    el('message').className = bad ? 'bad' : '';
+  }
+
+  // textContent only, so nothing from the Sheet or E*TRADE can run as code
+  function line(parent, text, style) {
+    const p = document.createElement('p');
+    p.textContent = text;
+    p.className = style || '';
+    parent.appendChild(p);
+    return p;
+  }
+
+  function show(r) {
+    busy(false);
+    el('login').hidden = r.loggedIn;
+    el('done').hidden = !r.loggedIn;
+    if (!r.loggedIn) {
+      el('link').href = r.link;
+      el('until').textContent = r.until;
+      say('Not logged in yet today.');
+      return;
+    }
+    el('code').value = '';
+    const problem = r.status.indexOf('Problem') === 0;
+    say(problem ? r.status : 'You are logged in. ' + r.status, problem);
+    el('ideas').textContent = el('notes').textContent = '';
+    if (!r.ideas.length) line(el('ideas'), 'No ideas listed.');
+    r.ideas.forEach(i => {
+      const box = document.createElement('div');
+      box.className = 'idea';
+      line(box, i.title).style.fontWeight = 'bold';
+      line(box, i.details);
+      line(box, 'Price ' + i.price + ', cost ' + i.cost + ', can lose ' + i.lose);
+      line(box, i.why, 'small');
+      el('ideas').appendChild(box);
+    });
+    r.notes.forEach(n => line(el('notes'), n, 'small'));
+  }
+
+  function busy(on) {
+    ['send', 'fresh', 'check'].forEach(id => { el(id).disabled = on; });
+  }
+
+  function ask(name, text, value) {
+    busy(true);
+    say(text);
+    google.script.run.withSuccessHandler(show)
+      .withFailureHandler(e => { busy(false); say(e.message, true); })[name](value);
+  }
+
+  el('send').onclick = () => {
+    const code = el('code').value.trim();
+    if (code) ask('phoneLogin', 'Logging in and looking for ideas...', code);
+    else say('Paste the code first.', true);
+  };
+  el('fresh').onclick = () => { el('code').value = ''; ask('phoneNewLink', 'Getting a new link...'); };
+  el('check').onclick = () => ask('phoneCheck', 'Looking for ideas...');
+  // if the first check fails, still offer a way to try again
+  busy(true);
+  google.script.run.withSuccessHandler(show).withFailureHandler(e => {
+    busy(false);
+    say(e.message + ' Reload this page to try again.', true);
+  }).phoneOpen();
+</script>
+</body>
+</html>

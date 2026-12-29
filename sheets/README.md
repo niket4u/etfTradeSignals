@@ -5,15 +5,31 @@ Emails a trend signal for each ticker every weekday morning. No Pi or server nee
 ## Setup
 1. Create a new Google Sheet.
 2. Extensions > Apps Script. Delete the sample code, paste in `Code.gs`, Save.
+   For trade ideas, also add `Ideas.gs`, `Phone.gs` and `LoginPage.html` with those names.
 3. Pick `setup` in the function list, click Run, and allow the permissions.
 4. Pick `runDaily`, click Run, and check your email.
 
-`setup` adds the `Tickers` and `History` tabs and schedules the run for about
+`setup` adds the `Tickers`, `Holdings` and `History` tabs and schedules the run for about
 8 AM New York time. To change tickers, edit the `Tickers` tab (crypto ends in `-USD`).
 
 ## Holdings
-On the `Tickers` tab, fill in `Shares` and `Avg cost` (per share) for what you own.
-The email then shows each holding's value and gain or loss. Leave blank if you don't own it.
+On the `Holdings` tab, list what you own with `Shares` and `Avg cost` (per share).
+The email then shows each holding's value and gain or loss. It doesn't need to be on `Tickers`.
+
+## Trade ideas (optional, needs E*TRADE)
+Suggests an SPY call spread and shares of the 3 strongest sector ETFs that fit the limits on the
+`Trades` tab. For paper trading. Neither kind reliably beat holding SPY in tests. It only reads
+prices and never places an order.
+
+1. Get a live (not sandbox) individual key at https://developer.etrade.com/getting-started
+2. In Script Properties, add `ETRADE_KEY` and `ETRADE_SECRET`.
+3. Run `setupIdeas`. It adds the `Trade ideas` tab and an hourly check while the market is open.
+4. Log in once each trading day, on the `Trade ideas` tab or the phone page.
+
+The `Trades` tab is not created by the script. Its settings, formulas and totals live in the Sheet.
+
+**Phone page:** Deploy > New deployment > Web app, with access set to "Only myself". Bookmark the link.
+After changing the code, edit that same deployment (new version), or the page keeps running the old code.
 
 ## AI market pulse (optional)
 Gemini reads recent headlines and indicators and adds a second opinion. It never changes the signal.
