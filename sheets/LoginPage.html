@@ -80,6 +80,7 @@
       line(box, i.details);
       line(box, 'Price ' + i.price + ', cost ' + i.cost + ', can lose ' + i.lose);
       line(box, i.why, 'small');
+      if (i.ai) line(box, 'AI view (can be wrong) - ' + i.ai, 'small');
       el('ideas').appendChild(box);
     });
     r.notes.forEach(n => line(el('notes'), n, 'small'));

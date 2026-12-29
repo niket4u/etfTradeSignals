@@ -25,6 +25,7 @@ prices and never places an order.
 2. In Script Properties, add `ETRADE_KEY` and `ETRADE_SECRET`.
 3. Run `setupIdeas`. It adds the `Trade ideas` tab and an hourly check while the market is open.
 4. Log in once each trading day, on the `Trade ideas` tab or the phone page.
+   An email with the phone page link comes at about 9 AM New York time on weekdays.
 
 The `Trades` tab is not created by the script. Its settings, formulas and totals live in the Sheet.
 
@@ -32,11 +33,12 @@ The `Trades` tab is not created by the script. Its settings, formulas and totals
 After changing the code, edit that same deployment (new version), or the page keeps running the old code.
 
 ## AI market pulse (optional)
-Gemini reads recent headlines and indicators and adds a second opinion. It never changes the signal.
+Gemini reads recent headlines and indicators and adds a second opinion, on the daily signals and on
+each trade idea. It knows the trading rules (`AI_RULES` in `Code.gs`). It never changes a signal or an idea.
 1. Get a key at https://aistudio.google.com (Get API key). Use a project without billing to stay free.
 2. In Apps Script: Project Settings (gear) > Script Properties > add `GEMINI_API_KEY`.
 
-Don't paste the key into the code. Your holdings are not sent to Gemini.
+Don't paste the key into the code. Your holdings, budget and quantities are not sent to Gemini.
 
 ## Backtest
 In Apps Script, run `backtest`, then look at the `Backtest` tab.

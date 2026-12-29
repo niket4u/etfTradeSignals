@@ -14,6 +14,7 @@ function doGet() {
 function phoneOpen() {
   return withLock(() => {
     const sheet = ideasSheet();
+    startTimers();   // so you never need Apps Script on a computer just to switch them on
     return etradeStillLoggedIn() ? phoneIdeas(sheet) : phoneLink();
   });
 }
@@ -84,7 +85,7 @@ function phoneIdeas(sheet) {
     status: String(sheet.getRange('B4').getValue()),
     ideas: rows.filter(r => r[1]).map(r => ({
       title: r[4] + ' x ' + r[1] + ' ' + r[2], details: r[3] || 'stop ' + r[6],
-      price: r[5], cost: r[7], lose: r[8], why: r[10]
+      price: r[5], cost: r[7], lose: r[8], why: r[10], ai: r[11]
     })),
     notes: rows.filter(r => r[0] && !r[1]).map(r => r[0])
   };
