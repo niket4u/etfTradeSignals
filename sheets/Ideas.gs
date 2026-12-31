@@ -6,10 +6,13 @@
  * Daily: on the Trade ideas tab tick B1, open the link, log in, paste the code in B3.
  *        E*TRADE logins end at midnight New York time.
  * 9 AM:   morningLogin() emails you the login page on weekdays.
- * Hourly: while the market is open, hourlyIdeas() checks again. It emails only what is new that day.
+ * Hourly: while the market is open, hourlyIdeas() checks again and emails you every time.
  */
 const IDEAS_TAB = 'Trade ideas';
 const ETRADE_API = 'https://api.etrade.com';
+// SIGNALS ONLY. The script may log in and read prices. Every other E*TRADE address, such as orders
+// and accounts, is refused in etradeGet(). Do not widen this list.
+const ETRADE_ALLOWED = /^\/(oauth\/(request_token|access_token|renew_access_token)|v1\/market\/(quote\/[^\/?#]+|optionchains|optionexpiredate)\.json)$/;
 const SPREAD_ETF = 'SPY';
 const SECTORS = ['XLB', 'XLE', 'XLF', 'XLI', 'XLK', 'XLP', 'XLU', 'XLV', 'XLY'];
 const IDEA_DAYS = 60;          // look for an expiry about this many days away
@@ -70,7 +73,9 @@ function hourlyIdeas() {
   if (!lock.tryLock(1000)) return;   // you are using the tab right now
   try {
     if (etradeStillLoggedIn()) {
-      sheet.getRange('B4').setValue(runIdeas(sheet, true));
+      const status = runIdeas(sheet, true);
+      const lab = labStep();
+      sheet.getRange('B4').setValue(status + (lab ? '. ' + lab : ''));
     } else {
       sheet.getRange('B4').setValue('Not logged in. Tick B1 to start.');
       if (firstToday(['login']).length) sendLoginEmail('Hourly checks are waiting for today\'s E*TRADE login.');
@@ -80,6 +85,16 @@ function hourlyIdeas() {
     if (firstToday(['error']).length) sendMail('Trade ideas - hourly check failed', err.message + '\n\n' + ss.getUrl());
   } finally {
     lock.releaseLock();
+  }
+}
+
+/** The strategy lab (Lab.js) runs after the ideas. If it fails, the ideas are still fine. */
+function labStep() {
+  try {
+    return runLab();
+  } catch (err) {
+    if (firstToday(['lab error']).length) sendMail('Strategy lab - run failed', err.message + '\n\nIt tries again every hour.');
+    return 'Lab failed: ' + err.message;
   }
 }
 
@@ -184,6 +199,7 @@ function readToken(kind) {
 
 /** One signed GET request. query = what follows the ?. extra = extra login fields. */
 function etradeGet(path, query, extra, token) {
+  if (!ETRADE_ALLOWED.test(path)) throw new Error('Blocked: this app only reads prices, it never trades');
   const url = ETRADE_API + path;
   const oauth = Object.assign({
     oauth_consumer_key: etradeSetting('ETRADE_KEY'),
@@ -197,6 +213,7 @@ function etradeGet(path, query, extra, token) {
 
   const queryText = Object.keys(query).map(k => enc(k) + '=' + enc(query[k])).join('&');
   const response = UrlFetchApp.fetch(url + (queryText ? '?' + queryText : ''), {
+    method: 'get',   // reading only
     headers: { Authorization: 'OAuth realm="",' + Object.keys(oauth).map(k => k + '="' + enc(oauth[k]) + '"').join(',') },
     muteHttpExceptions: true
   });
@@ -257,26 +274,27 @@ function asList(x) { return !x ? [] : Array.isArray(x) ? x : [x]; }
 
 /** Latest price per ticker, up to 25 tickers. live = false if any price is not marked real-time. */
 function etradePrices(tickers) {
-  const out = { price: {}, live: true };
+  const out = { price: {}, live: true, open: false };   // open: E*TRADE says the market is trading now
   const reply = etradeJson('quote/' + tickers.join(','), {}).QuoteResponse;
   asList(reply && reply.QuoteData).forEach(q => {
     const price = q.All && Number(q.All.lastTrade);
     if (price > 0) out.price[q.Product.symbol] = price;
     if (q.quoteStatus !== 'REALTIME') out.live = false;
+    if (['REALTIME', 'DELAYED'].indexOf(q.quoteStatus) >= 0) out.open = true;
   });
   return out;
 }
 
-/** Calls for one expiry, lowest strike first. */
-function etradeCalls(ticker, expiry, near) {
+/** Calls (or puts, if type is 'PUT') for one expiry, lowest strike first. */
+function etradeCalls(ticker, expiry, near, type) {
   const reply = etradeJson('optionchains', {
     symbol: ticker, expiryYear: expiry.year, expiryMonth: expiry.month, expiryDay: expiry.day,
-    chainType: 'CALL', priceType: 'ALL', includeWeekly: 'true',
+    chainType: type || 'CALL', priceType: 'ALL', includeWeekly: 'true',
     strikePriceNear: Math.round(near), noOfStrikes: 40
   }).OptionChainResponse;
   return {
     live: !!reply && reply.quoteType === 'REALTIME',
-    calls: asList(reply && reply.OptionPair).map(p => p.Call).filter(Boolean)
+    calls: asList(reply && reply.OptionPair).map(p => type === 'PUT' ? p.Put : p.Call).filter(Boolean)
       .sort((a, b) => a.strikePrice - b.strikePrice)
   };
 }
@@ -316,6 +334,38 @@ function pickSpread(calls, price, limit) {
     if (pairs.length) return lastOf(pairs);
   }
   return null;
+}
+
+/** Says which limit stopped pickSpread(). */
+function whyNoSpread(calls, price) {
+  const near = calls.filter(c => Math.abs(c.strikePrice / price - 1) <= 0.01), buys = near.filter(easyToTrade);
+  if (!buys.length) return whyHard(near, calls, MIN_OPEN_INTEREST, MAX_GAP);
+  const costs = buys.map(b => calls.filter(easyToTrade).filter(c => c.strikePrice > b.strikePrice).map(c => b.ask - c.bid))
+    .reduce((all, x) => all.concat(x), []).filter(c => c > 0);
+  return costs.length ? 'the cheapest costs ' + money(Math.min.apply(null, costs) * 100) : 'no higher strike is easy to trade';
+}
+
+/** The strikes E*TRADE sent within 1% of the price, and which of them pass the easy() test. */
+function strikeList(calls, price, expiry, easy) {
+  const near = calls.filter(c => Math.abs(c.strikePrice / price - 1) <= 0.01);
+  const names = list => list.map(c => Number(c.strikePrice)).join(', ') || 'none';
+  return 'Strikes sent near ' + money(price) + ' for ' + expiry.month + '/' + expiry.day + ': ' + names(near) +
+    '. Easy to trade: ' + names(near.filter(easy));
+}
+
+/** Why none of these options is easy to trade. all = everything E*TRADE sent, to spot a wrong or short list. */
+function whyHard(options, all, minInterest, maxGap) {
+  if (!all.length) return 'E*TRADE sent no options';
+  if (!options.length) {
+    const strikes = all.map(c => Number(c.strikePrice));
+    return 'no strike near the price, only ' + Math.min.apply(null, strikes) + ' to ' + Math.max.apply(null, strikes);
+  }
+  const noBid = options.filter(c => !(Number(c.bid) > 0)).length;
+  const few = options.filter(c => Number(c.bid) > 0 && !(Number(c.openInterest) >= minInterest)).length;
+  const wide = options.length - noBid - few;
+  return [noBid && noBid + ' with no buyer', few && few + ' with under ' + minInterest + ' open contracts',
+          wide && wide + ' with a buy/sell gap over ' + Math.round(maxGap * 100) + '%'].filter(Boolean).join(', ') +
+    ', out of ' + options.length + ' strike(s) near the price';
 }
 
 /** Whole shares that keep both the loss at the stop and the cost within the limits. */
@@ -388,7 +438,7 @@ function aiViews(ideas) {
 
 /**
  * Finds the ideas and fills the tab. Returns the status text.
- * Emails every time you run it yourself; hourly runs email only if something is new today.
+ * Emails every time, except an hourly run on a holiday.
  */
 function runIdeas(sheet, hourly) {
   const ss = SpreadsheetApp.getActive();
@@ -396,6 +446,7 @@ function runIdeas(sheet, hourly) {
   const ideas = [], skipped = [];
   const quotes = etradePrices([SPREAD_ETF].concat(SECTORS, room.open.map(t => t.ticker))
     .filter((t, i, all) => t && all.indexOf(t) === i));
+  if (hourly && !quotes.open) return 'Hourly check: E*TRADE says the market is closed now, no email sent';
   const alerts = tradeAlerts(room.open, quotes.price);
   let live = quotes.live;
   const attempt = (name, work) => {
@@ -419,7 +470,7 @@ function runIdeas(sheet, hourly) {
       const chain = etradeCalls(SPREAD_ETF, expiry, price);
       if (!chain.live) live = false;
       const s = pickSpread(chain.calls, price, Math.min(room.limit, room.cash));
-      if (!s) throw new Error('nothing easy to trade fits ' + money(room.limit));
+      if (!s) throw new Error('nothing easy to trade fits ' + money(room.limit) + ' (' + whyNoSpread(chain.calls, price) + '. ' + strikeList(chain.calls, price, expiry, easyToTrade) + ')');
       ideas.push([false, SPREAD_ETF, 'Call spread',
                   optionDetails(expiry, s.buy.strikePrice, s.sell.strikePrice), 1, s.cost, '',
                   s.cost * 100, s.cost * 100, (s.width - s.cost) * 100,
@@ -452,13 +503,10 @@ function runIdeas(sheet, hourly) {
   fillIdeasTab(sheet, ideas, skipped, notes);
   // prices move all day, so an idea or alert counts as new by its trade, not its price
   const fresh = firstToday(ideas.map(i => i[1] + ' ' + i[2]).concat(alerts.map(a => 'alert ' + a.split(':')[0])));
-  const send = !hourly || fresh.length > 0;
-  if (send) {
-    sendMail((alerts.length ? 'Paper trade alert - ' : 'Trade ideas - ') + when, ideasText(ideas, skipped, notes, alerts),
-             ideasHtml(ideas, skipped, notes, when, ss.getUrl(), alerts));
-  }
-  return (hourly ? 'Hourly check ' : 'Done ') + when + ', ' + ideas.length + ' idea(s), ' + alerts.length + ' alert(s)' +
-    (send ? '' : ', nothing new to email');
+  if (hourly) notes.unshift(fresh.length ? 'New since the last check today: ' + fresh.join(', ') + '.' : 'Nothing new since the last check today. Prices are updated.');
+  sendMail((alerts.length ? 'Paper trade alert - ' : 'Trade ideas - ') + when, ideasText(ideas, skipped, notes, alerts),
+           ideasHtml(ideas, skipped, notes, when, ss.getUrl(), alerts));
+  return (hourly ? 'Hourly check ' : 'Done ') + when + ', ' + ideas.length + ' idea(s), ' + alerts.length + ' alert(s), emailed';
 }
 
 function two(n) { return ('0' + n).slice(-2); }
@@ -537,7 +585,7 @@ function ideasHtml(ideas, skipped, notes, when, url, alerts) {
     section('Ideas', '', ideas.length
       ? table(['Trade', '#Price', '#Cost', '#Can lose', '#Can make'], ideas.map(i =>
           [bold(i[4] + ' x ' + i[1] + ' ' + i[2]) + (i[3] ? small(i[3]) : small('stop ' + money(i[6]))) + small(i[10]) + (i[11] ? small('AI view (can be wrong) - ' + i[11]) : ''),
-           money(i[5]), money(i[7]), money(i[8]), i[9] === '' ? 'No cap' : money(i[9])]))
+           money(i[5]), money(i[7]), couldLose(i[8]), i[9] === '' ? 'No cap' : money(i[9])]))
       : note('No trade today')) +
     (skipped.length ? section('Skipped', '', table(['Why'], skipped.map(s => [esc(s)]))) : '') +
     '<p style="margin:24px 0 0"><a href="' + esc(url) + '">Open the sheet to add one to your paper trades</a></p></div>';
@@ -545,7 +593,7 @@ function ideasHtml(ideas, skipped, notes, when, url, alerts) {
 
 function ideasText(ideas, skipped, notes, alerts) {
   return notes.concat(alerts.length ? ['', 'ACT ON THESE'].concat(alerts) : [], '', ideas.length ? ideas.map(i => i[4] + ' x ' + i[1] + ' ' + i[2] + ' ' + (i[3] || 'stop ' + money(i[6])) +
-      ' at ' + money(i[5]) + ', cost ' + money(i[7]) + ', can lose ' + money(i[8]) +
+      ' at ' + money(i[5]) + ', cost ' + money(i[7]) + ', can lose ' + money(-i[8]) +
       (i[11] ? '\n  AI view (can be wrong) - ' + i[11] : '')) : ['No trade today'],
     skipped.length ? ['', 'SKIPPED'].concat(skipped) : []).join('\n');
 }

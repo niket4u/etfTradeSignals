@@ -38,6 +38,8 @@
   <h2>Trade ideas</h2>
   <div id="ideas"></div>
   <div id="notes"></div>
+  <h2>Strategy lab (paper trades)</h2>
+  <div id="lab"></div>
   <button id="check" class="button">Check again now</button>
 </div>
 
@@ -84,6 +86,17 @@
       el('ideas').appendChild(box);
     });
     r.notes.forEach(n => line(el('notes'), n, 'small'));
+    el('lab').textContent = '';
+    if (!r.lab) line(el('lab'), 'Starts at the first hourly check after 10 AM ET, if you are logged in.', 'small');
+    (r.lab ? r.lab.rows : []).forEach(s => {
+      const box = document.createElement('div');
+      box.className = 'idea';
+      line(box, s.name + ': ' + s.total).style.fontWeight = 'bold';
+      line(box, s.closed + ' closed, ' + s.open + ' open. ' + s.verdict);
+      line(box, 'Today: ' + s.today, 'small');
+      el('lab').appendChild(box);
+    });
+    (r.lab ? r.lab.notes : []).forEach(n => line(el('lab'), n, 'small'));
   }
 
   function busy(on) {

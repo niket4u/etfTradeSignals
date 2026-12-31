@@ -5,7 +5,7 @@ Emails a trend signal for each ticker every weekday morning. No Pi or server nee
 ## Setup
 1. Create a new Google Sheet.
 2. Extensions > Apps Script. Delete the sample code, paste in `Code.gs`, Save.
-   For trade ideas, also add `Ideas.gs`, `Phone.gs` and `LoginPage.html` with those names.
+   For trade ideas, also add `Ideas.gs`, `Lab.gs`, `Phone.gs` and `LoginPage.html` with those names.
 3. Pick `setup` in the function list, click Run, and allow the permissions.
 4. Pick `runDaily`, click Run, and check your email.
 
@@ -24,6 +24,7 @@ prices and never places an order.
 1. Get a live (not sandbox) individual key at https://developer.etrade.com/getting-started
 2. In Script Properties, add `ETRADE_KEY` and `ETRADE_SECRET`.
 3. Run `setupIdeas`. It adds the `Trade ideas` tab and an hourly check while the market is open.
+   Each check emails you, except on market holidays.
 4. Log in once each trading day, on the `Trade ideas` tab or the phone page.
    An email with the phone page link comes at about 9 AM New York time on weekdays.
 
@@ -31,6 +32,19 @@ The `Trades` tab is not created by the script. Its settings, formulas and totals
 
 **Phone page:** Deploy > New deployment > Web app, with access set to "Only myself". Bookmark the link.
 After changing the code, edit that same deployment (new version), or the page keeps running the old code.
+
+## Strategy lab (part of trade ideas)
+`Lab.gs` paper trades 10 strategies on sector and commodity ETFs, to learn which ones work. It runs once
+a day, in the first hourly check after 10 AM New York time, and emails the results.
+
+- Each strategy opens up to 2 trades a day. An option trade can lose at most $200, fees included.
+  Shares are sold at a 12% stop, or after about 30 days like everything else.
+- It buys at the ask, sells at the bid and counts option fees, so new option trades start slightly negative.
+- Three strategies pick at random. One that can't beat them isn't finding anything.
+- It gives no verdict on a strategy before 12 closed trades.
+- Tabs: `Lab` (results, and why trades were skipped), `Lab trades` and `Lab daily`. The script creates them.
+
+Paper trades only. The script refuses every E*TRADE address except login and prices.
 
 ## AI market pulse (optional)
 Gemini reads recent headlines and indicators and adds a second opinion, on the daily signals and on

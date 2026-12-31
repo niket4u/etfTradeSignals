@@ -558,7 +558,7 @@ function emailHtml(m) {
     parts.push(section('Paper trades', 'not real money', (m.trades.open.length
       ? table(['Trade', '#Can lose', '#Result', 'Exit by', 'Status'], m.trades.open.map(o =>
           [bold(o.name) + (o.details ? '<br><span style="font-size:12px;color:' + GREY + '">' + esc(o.details) + '</span>' : ''),
-           money(o.maxLoss), typeof o.result === 'number' ? colored(money(o.result), o.result < 0 ? RED : GREEN) : '-',
+           couldLose(o.maxLoss), typeof o.result === 'number' ? colored(money(o.result), o.result < 0 ? RED : GREEN) : '-',
            esc(o.exitBy), (o.status === 'Open' ? esc(o.status) : colored(o.status, RED)) +
              (o.check === 'OK' ? '' : '<br>' + colored(o.check, RED))]))
       : note('No open trades')) + note(tradeTotals(m.trades))));
@@ -632,6 +632,8 @@ function badge(text) {
 }
 
 function percent(n) { return colored((n > 0 ? '+' : '') + n.toFixed(1) + '%', n < 0 ? RED : GREEN); }
+/** The most a trade can lose, shown as a red minus amount. */
+function couldLose(n) { return colored(money(-n), RED); }
 function colored(text, color) { return '<span style="color:' + color + '">' + esc(text) + '</span>'; }
 function bold(text) { return '<b>' + esc(text) + '</b>'; }
 function note(text) { return '<p style="margin:6px 0 0;font-size:12px;color:' + GREY + '">' + esc(text) + '</p>'; }

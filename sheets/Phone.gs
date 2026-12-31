@@ -87,7 +87,8 @@ function phoneIdeas(sheet) {
       title: r[4] + ' x ' + r[1] + ' ' + r[2], details: r[3] || 'stop ' + r[6],
       price: r[5], cost: r[7], lose: r[8], why: r[10], ai: r[11]
     })),
-    notes: rows.filter(r => r[0] && !r[1]).map(r => r[0])
+    notes: rows.filter(r => r[0] && !r[1]).map(r => r[0]),
+    lab: phoneLab()
   };
 }
 
